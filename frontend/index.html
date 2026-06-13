@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>深海油气管线 DAS 实时振动瀑布图监测大屏</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="top-bar">
+      <div class="title-section">
+        <h1 class="main-title">
+          <span class="glow">OCEAN DAS MONITOR</span>
+        </h1>
+        <p class="subtitle">深海油气输送管线分布式光纤声学传感 · 实时结构健康监测系统</p>
+      </div>
+      <div class="status-panel" id="statusPanel">
+        <div class="status-item">
+          <span class="status-label">连接状态</span>
+          <span class="status-value" id="connStatus">
+            <span class="dot" id="connDot"></span>
+            <span id="connText">连接中...</span>
+          </span>
+        </div>
+        <div class="status-item">
+          <span class="status-label">数据流</span>
+          <span class="status-value" id="streamStatus">待机</span>
+        </div>
+        <div class="status-item">
+          <span class="status-label">处理帧率</span>
+          <span class="status-value highlight" id="fpsValue">-- FPS</span>
+        </div>
+        <div class="status-item">
+          <span class="status-label">帧数</span>
+          <span class="status-value" id="frameCount">#0</span>
+        </div>
+        <div class="status-item">
+          <span class="status-label">事件数</span>
+          <span class="status-value warning" id="eventCount">0</span>
+        </div>
+        <div class="status-item">
+          <span class="status-label">管线长度</span>
+          <span class="status-value" id="pipelineLen">-- km</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="dashboard-grid">
+      <section class="waterfall-section">
+        <div class="section-header">
+          <h2>时空振动瀑布图 (Strain Rate · Spatio-Temporal Waterfall)</h2>
+          <div class="waterfall-controls">
+            <label>
+              色谱范围
+              <select id="colorScale">
+                <option value="-1,1">±1σ (平衡)</option>
+                <option value="-0.5,0.5" selected>±0.5σ (敏感)</option>
+                <option value="-2,2">±2σ (宏观)</option>
+              </select>
+            </label>
+            <label>
+              配色
+              <select id="colorMap">
+                <option value="balance" selected>Balance (平衡红蓝)</option>
+                <option value="RdBu_r">RdBu (经典红蓝)</option>
+                <option value="Jet">Jet (彩虹)</option>
+                <option value="Viridis">Viridis (感知均匀)</option>
+                <option value="Hot">Hot (热成像)</option>
+              </select>
+            </label>
+            <button id="btnPause" class="control-btn">⏸ 暂停</button>
+            <button id="btnReset" class="control-btn">↺ 重置视图</button>
+          </div>
+        </div>
+        <div id="waterfallChart" class="waterfall-chart"></div>
+        <div class="axis-labels">
+          <span class="x-label">时间轴 Time →</span>
+          <span class="y-label">↑ 光纤距离 Fiber Distance (m)</span>
+        </div>
+      </section>
+
+      <aside class="side-panel">
+        <div class="panel-card">
+          <h3>实时能量线谱 (RMS per Channel)</h3>
+          <div id="energyProfile" class="energy-profile"></div>
+          <div class="energy-stats" id="energyStats">
+            <div><span>峰值位置</span><strong id="peakPos">-- m</strong></div>
+            <div><span>峰值幅度</span><strong id="peakAmp">--</strong></div>
+            <div><span>平均能量</span><strong id="avgEnergy">--</strong></div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <h3>控制面板</h3>
+          <div class="control-group">
+            <button id="btnStart" class="btn-primary">▶ 开始采集</button>
+            <button id="btnStop" class="btn-danger">■ 停止</button>
+          </div>
+          <div class="control-group">
+            <label>
+              帧间隔 (ms)
+              <input type="range" id="frameInterval" min="20" max="500" step="10" value="150" />
+              <span id="frameIntervalVal">150 ms</span>
+            </label>
+            <label>
+              自动事件注入 (s)
+              <input type="range" id="eventInterval" min="5" max="60" step="5" value="15" />
+              <span id="eventIntervalVal">15 s</span>
+            </label>
+          </div>
+          <div class="control-group">
+            <h4>手动注入事件</h4>
+            <div class="inline-controls">
+              <select id="eventType">
+                <option value="mechanical_knock">🔨 机械敲击</option>
+                <option value="gas_leak">💨 气体泄漏</option>
+                <option value="liquid_leak">💧 液体泄漏</option>
+              </select>
+              <input type="number" id="eventPos" placeholder="位置 (m)" value="3000" min="0" max="10000" />
+            </div>
+            <button id="btnInject" class="btn-warn">⚡ 注入事件</button>
+          </div>
+        </div>
+
+        <div class="panel-card event-log-card">
+          <h3>事件日志</h3>
+          <ul id="eventLog" class="event-log"></ul>
+        </div>
+      </aside>
+    </main>
+
+    <footer class="bottom-bar">
+      <span class="sys-info">DAS Monitor v1.0 | Xarray + Dask + Plotly WebGL | © Ocean Pipeline Health Monitoring</span>
+      <span class="sys-info" id="procInfo">--</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
