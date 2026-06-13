@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from typing import Optional, Tuple, List
 import logging
 
+from hdf5_reader import read_hdf5_slice_safe
+
 logger = logging.getLogger(__name__)
 
 
@@ -253,3 +255,185 @@ class RollingWindowCollector:
 
     def reset(self):
         self._frames.clear()
+
+
+class HistoricalBatchProcessor:
+    """历史 HDF5 切片文件批量重采样处理器 — Dask 并发 + 句柄刚性回收。
+
+    针对"50 公里管线 × 数千历史切片"的长稳分析场景：
+      - 每个 dask.delayed 任务内部独立 with 包裹读取 → 句柄随任务消亡
+      - Worker 进程内零全局句柄缓存 → 长稳不泄漏
+      - 读取 → 一阶差分 → 重采样 全链路在 delayed 内完成 → 减少数据搬运
+
+    **关键设计原则**：
+      1. 所有文件 I/O 严格在 with 块内
+      2. h5py.File 对象绝不逃出 delayed 闭包
+      3. 每个 worker 任务完成后 gc.collect() 兜底
+      4. 提供句柄监控 API，便于长稳巡检
+    """
+
+    def __init__(self,
+                 config: ResampleConfig = None,
+                 dataset_path: str = "/phase",
+                 temporal_sampling_hz: float = 4000.0,
+                 spatial_sampling_m: float = 1.0,
+                 fiber_axis: int = 0,
+                 time_axis: int = 1):
+        self.config = config or ResampleConfig()
+        self.dataset_path = dataset_path
+        self.dt = 1.0 / temporal_sampling_hz
+        self.spatial_sampling_m = spatial_sampling_m
+        self.fiber_axis = fiber_axis
+        self.time_axis = time_axis
+
+        self._resampler = DaskResampler(self.config)
+        self._total_files_processed = 0
+
+    # ── 核心：单文件处理原语（dask.delayed 安全） ───────
+
+    def _process_single_file(self, filepath: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """处理单个 HDF5 文件：读取 → 一阶差分 → 重采样。
+
+        **此函数是 dask.delayed 的闭包执行体，必须保证：**
+          - 所有文件操作在 with 内
+          - 不缓存任何全局句柄
+          - 返回纯 numpy 数组（不能有 h5py 对象）
+        """
+        try:
+            data = read_hdf5_slice_safe(filepath, self.dataset_path)
+
+            if self.fiber_axis != 0 or self.time_axis != 1:
+                data = np.moveaxis(np.asarray(data),
+                                   [self.fiber_axis, self.time_axis],
+                                   [0, 1])
+
+            strain_rate = np.diff(data, axis=1, prepend=data[:, :1]) / self.dt
+            del data
+
+            n_fiber, n_time = strain_rate.shape
+            fiber_idx = np.arange(n_fiber) * self.spatial_sampling_m
+            time_idx = np.arange(n_time) * self.dt
+
+            resampled, f_idx, t_idx = self._resampler.resample_numpy(strain_rate)
+            f_coords = fiber_idx[f_idx]
+            t_coords = time_idx[t_idx]
+
+            return resampled, f_coords, t_coords
+
+        finally:
+            import gc
+            gc.collect()
+
+    # ── 批量处理接口 ──────────────────────────────────────
+
+    def process_batch(self, filepaths: List[str],
+                      use_dask: bool = True) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """批量处理多个 HDF5 文件，拼接为连续时空瀑布图。
+
+        Args:
+            filepaths: HDF5 文件路径列表（按时间顺序）
+            use_dask: 是否使用 dask.delayed 并发
+
+        Returns:
+            (stacked_z, fiber_coords, time_coords) — 拼接后的瀑布图矩阵
+        """
+        if not filepaths:
+            raise ValueError("Empty file list")
+
+        if use_dask:
+            import dask
+            results = [
+                dask.delayed(self._process_single_file)(fp)
+                for fp in filepaths
+            ]
+            computed = dask.compute(*results)
+        else:
+            computed = [self._process_single_file(fp) for fp in filepaths]
+
+        self._total_files_processed += len(filepaths)
+
+        fiber_coords = computed[0][1]
+        all_z = []
+        all_t_coords = []
+        t_offset = 0.0
+
+        for z_arr, f_coord, t_coord in computed:
+            if z_arr.shape[0] != len(fiber_coords):
+                logger.warning(f"Fiber dimension mismatch, skipping frame")
+                continue
+            all_z.append(z_arr)
+            all_t_coords.append(t_coord + t_offset)
+            if len(t_coord) > 1:
+                t_offset = t_coord[-1] + t_offset + (t_coord[1] - t_coord[0])
+            else:
+                t_offset = t_coord[-1] + t_offset + self.dt * 100
+
+        stacked = np.hstack(all_z)
+        times = np.concatenate(all_t_coords)
+
+        return stacked, fiber_coords, times
+
+    def process_batch_for_frontend(self, filepaths: List[str],
+                                    use_dask: bool = True) -> dict:
+        """批量处理并返回前端可直接消费的 JSON 结构。"""
+        stacked, f_coords, t_coords = self.process_batch(filepaths, use_dask=use_dask)
+
+        abs_max = float(np.max(np.abs(stacked))) if stacked.size > 0 else 1.0
+        if abs_max == 0:
+            abs_max = 1.0
+        normalized = (stacked / abs_max).astype(np.float32)
+
+        return {
+            "z": normalized.tolist(),
+            "x": t_coords.tolist(),
+            "y": f_coords.tolist(),
+            "vmin": -1.0,
+            "vmax": 1.0,
+            "abs_max": abs_max,
+            "shape": list(stacked.shape),
+            "file_count": len(filepaths),
+            "files_processed": self._total_files_processed,
+            "time_span_s": float(t_coords[-1] - t_coords[0]) if len(t_coords) > 1 else 0,
+            "pipeline_length_m": float(f_coords[-1]) if len(f_coords) > 1 else 0,
+            "timestamp": __import__("time").time(),
+        }
+
+    def process_directory(self, directory: str,
+                          pattern: str = "*.h5",
+                          use_dask: bool = True,
+                          max_files: Optional[int] = None) -> dict:
+        """扫描目录下所有 HDF5 文件，批量处理。
+
+        文件按文件名排序，模拟时间顺序。
+        """
+        import glob
+        import os
+
+        pattern_path = os.path.join(directory, pattern)
+        filepaths = sorted(glob.glob(pattern_path))
+
+        if max_files is not None and len(filepaths) > max_files:
+            step = len(filepaths) // max_files
+            filepaths = filepaths[::step][:max_files]
+
+        logger.info(f"Found {len(filepaths)} HDF5 files in {directory}")
+        return self.process_batch_for_frontend(filepaths, use_dask=use_dask)
+
+    # ── 资源监控 ─────────────────────────────────────────
+
+    @property
+    def total_files_processed(self) -> int:
+        return self._total_files_processed
+
+    @staticmethod
+    def get_open_fd_count() -> int:
+        """返回当前进程打开的文件描述符数量（用于长稳巡检）。"""
+        try:
+            import psutil, os
+            proc = psutil.Process(os.getpid())
+            return proc.num_fds() if hasattr(proc, "num_fds") else len(proc.open_files())
+        except Exception:
+            return -1
+
+    def reset_stats(self):
+        self._total_files_processed = 0

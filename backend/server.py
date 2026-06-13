@@ -15,7 +15,13 @@ from hdf5_parser import (
     StrainRateCalculator,
     frame_to_xarray,
 )
-from dask_resampler import DaskResampler, ResampleConfig, RollingWindowCollector
+from dask_resampler import (
+    DaskResampler,
+    ResampleConfig,
+    RollingWindowCollector,
+    HistoricalBatchProcessor,
+)
+from hdf5_reader import HDF5BatchReader, HDF5HandlePool, read_hdf5_slice_safe
 from simulator import DASSimulator
 
 logging.basicConfig(
@@ -104,6 +110,25 @@ class StreamController:
         self._event_counter: int = 0
         self._frame_counter: int = 0
         self._fps_smoothing: float = 0.0
+
+        self._history_proc = HistoricalBatchProcessor(
+            config=ResampleConfig(
+                target_time_points=300,
+                target_fiber_points=512,
+                aggregation="abs_max",
+                percentile_clip=99.0,
+            ),
+            dataset_path="/phase",
+            temporal_sampling_hz=4000.0,
+            spatial_sampling_m=1.0,
+        )
+
+        self._hdf5_reader = HDF5BatchReader(
+            dataset_path="/phase",
+            use_handle_pool=True,
+            max_open_files=32,
+            hard_limit=48,
+        )
 
     async def _process_and_push(self, phase: np.ndarray,
                                  fiber_idx: np.ndarray,
@@ -362,3 +387,186 @@ async def websocket_stream(websocket: WebSocket):
     except Exception as e:
         logger.error(f"WebSocket error: {e}")
         await manager.disconnect(websocket)
+
+
+# ─────────────────────────────────────────────────────────────────
+#  历史数据回放 & 句柄监控 API
+# ─────────────────────────────────────────────────────────────────
+
+import os
+import tempfile
+import glob
+
+_history_dir = os.path.join(tempfile.gettempdir(), "das_history_slices")
+os.makedirs(_history_dir, exist_ok=True)
+
+
+class HistoryRequest(BaseModel):
+    n_files: int = 100
+    n_fiber: int = 50000
+    n_time_per_file: int = 256
+    inject_events: bool = True
+    use_dask: bool = True
+
+
+@app.post("/api/history/generate")
+async def generate_history(req: HistoryRequest):
+    """生成一批演示用的历史 HDF5 切片文件。
+
+    模拟 50 公里管线、数百帧历史数据的场景，用于验证批量读取 & 句柄回收。
+    """
+    try:
+        sim = DASSimulator(
+            n_fiber_points=req.n_fiber,
+            n_time_points_per_frame=req.n_time_per_file,
+            spatial_sampling_m=1.0,
+            temporal_sampling_hz=4000.0,
+            noise_level=0.3,
+            seed=12345,
+        )
+
+        existing = glob.glob(os.path.join(_history_dir, "frame_*.h5"))
+        for p in existing:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+        for i in range(req.n_files):
+            if req.inject_events and i % 20 == 5:
+                pos = np.random.uniform(req.n_fiber * 0.1, req.n_fiber * 0.9)
+                etype = np.random.choice(
+                    ["mechanical_knock", "gas_leak", "liquid_leak"],
+                    p=[0.4, 0.3, 0.3],
+                )
+                sim.schedule_event(etype, fiber_position_m=pos, start_delay_s=0.0)
+
+            phase, fi, ti = sim.generate_frame()
+            filepath = os.path.join(_history_dir, f"frame_{i:05d}.h5")
+
+            with __import__("h5py").File(filepath, "w") as f:
+                f.create_dataset("/phase", data=phase.astype(np.float32))
+                f.attrs["frame_index"] = i
+                f.attrs["fiber_points"] = req.n_fiber
+                f.attrs["time_points"] = req.n_time_per_file
+
+        file_count = len(glob.glob(os.path.join(_history_dir, "frame_*.h5")))
+        total_size = sum(
+            os.path.getsize(os.path.join(_history_dir, f))
+            for f in os.listdir(_history_dir)
+        )
+
+        return {
+            "status": "ok",
+            "directory": _history_dir,
+            "file_count": file_count,
+            "total_size_bytes": total_size,
+            "n_fiber": req.n_fiber,
+            "n_time_per_file": req.n_time_per_file,
+        }
+
+    except Exception as e:
+        logger.error(f"Generate history failed: {e}", exc_info=True)
+        raise HTTPException(500, str(e))
+
+
+@app.get("/api/history/list")
+async def list_history():
+    """列出历史切片目录下的文件。"""
+    files = sorted(glob.glob(os.path.join(_history_dir, "frame_*.h5")))
+    return {
+        "directory": _history_dir,
+        "file_count": len(files),
+        "sample_files": files[:10],
+        "total_size_bytes": sum(os.path.getsize(f) for f in files),
+    }
+
+
+@app.post("/api/history/process")
+async def process_history(req: dict):
+    """批量处理历史 HDF5 切片文件，返回瀑布图数据。
+
+    核心验证点：
+      - 每个 dask.delayed 任务内部 with 包裹读取
+      - 任务完成后句柄刚性回收，不泄漏
+      - 句柄池 LRU 自动淘汰
+
+    Request body:
+        max_files: 最多处理的文件数 (默认: 全部)
+        use_dask:  是否使用 dask 并发 (默认: true)
+        use_pool:  是否使用句柄池 (默认: false，走 with 刚性回收)
+    """
+    try:
+        files = sorted(glob.glob(os.path.join(_history_dir, "frame_*.h5")))
+        if not files:
+            raise HTTPException(400, "No history files. Call /api/history/generate first.")
+
+        max_files = req.get("max_files")
+        if max_files is not None and max_files < len(files):
+            step = len(files) // max_files
+            files = files[::step][:max_files]
+
+        use_dask = req.get("use_dask", True)
+
+        controller._history_proc.reset_stats()
+        result = controller._history_proc.process_batch_for_frontend(
+            files, use_dask=use_dask,
+        )
+
+        fd_count = HistoricalBatchProcessor.get_open_fd_count()
+
+        result.update({
+            "source": "history_batch",
+            "fd_count_after": fd_count,
+            "pool_stats": controller._hdf5_reader.pool_stats,
+        })
+        return result
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Process history failed: {e}", exc_info=True)
+        raise HTTPException(500, str(e))
+
+
+@app.get("/api/resources/handle-pool")
+async def handle_pool_status():
+    """句柄池状态监控 — 长稳巡检端点。"""
+    return {
+        "pool": controller._hdf5_reader.pool_stats,
+        "open_fd_process": HistoricalBatchProcessor.get_open_fd_count(),
+        "files_processed": controller._history_proc.total_files_processed,
+    }
+
+
+@app.post("/api/resources/close-all-handles")
+async def close_all_handles():
+    """强制关闭所有缓存句柄 + gc 回收。
+
+    当长稳运行中检测到句柄异常增长时，可手动调用强制回收。
+    """
+    controller._hdf5_reader.close()
+    import gc
+    gc.collect()
+
+    return {
+        "status": "closed",
+        "open_fd_after": HistoricalBatchProcessor.get_open_fd_count(),
+    }
+
+
+@app.post("/api/resources/leak-check")
+async def leak_check():
+    """句柄泄漏自检 — 开发/CI 阶段用。
+
+    打开 100 个文件后对比 FD 数，验证 with 包裹是否生效。
+    """
+    try:
+        result = HDF5BatchReader.check_handle_leak_sanity()
+        return {
+            "status": "ok",
+            "result": result,
+        }
+    except Exception as e:
+        logger.error(f"Leak check failed: {e}", exc_info=True)
+        raise HTTPException(500, str(e))
