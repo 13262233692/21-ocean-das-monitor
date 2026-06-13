@@ -242,6 +242,12 @@ function updateStatus(payload) {
     `处理耗时: ${payload.processing_time_ms || 0} ms · ` +
     `时间窗: ${(payload.time_window_s || 0).toFixed(2)} s · ` +
     `应变率峰值: ${(payload.strain_abs_max || 0).toExponential(2)}`;
+
+  const fk = payload.fk_filter || {};
+  document.getElementById('fkNoisePct').textContent =
+    (fk.noise_energy_rejected_pct ?? '--') + (fk.noise_energy_rejected_pct != null ? ' %' : '');
+  document.getElementById('fkProcTime').textContent =
+    (fk.processing_time_ms ?? '--') + (fk.processing_time_ms != null ? ' ms' : '');
 }
 
 function logEvent(type, tagName, message) {
@@ -381,6 +387,58 @@ function bindControls() {
   };
   document.getElementById('colorMap').onchange = () => {
     document.getElementById('colorScale').onchange();
+  };
+
+  // ── FK 扇形滤波控件 ──────────────────────────
+  const fkEnabled = document.getElementById('fkEnabled');
+  const fkVelocity = document.getElementById('fkVelocity');
+  const fkVelocityVal = document.getElementById('fkVelocityVal');
+  const fkSmooth = document.getElementById('fkSmooth');
+  const fkSmoothVal = document.getElementById('fkSmoothVal');
+  const fkLowFloor = document.getElementById('fkLowFloor');
+  const fkLowFloorVal = document.getElementById('fkLowFloorVal');
+  const fkAdaptive = document.getElementById('fkAdaptive');
+
+  let fkDebounceTimer = null;
+  const applyFkConfig = (updates) => {
+    clearTimeout(fkDebounceTimer);
+    fkDebounceTimer = setTimeout(async () => {
+      try {
+        await apiCall('POST', '/fk-filter/update', updates);
+      } catch (e) {
+        console.warn('FK filter update failed:', e);
+      }
+    }, 150);
+  };
+
+  fkEnabled.onchange = () => {
+    const enabled = fkEnabled.checked;
+    applyFkConfig({ enabled });
+    logEvent('ev-info', 'f-k滤波', `${enabled ? '已启用' : '已关闭'}扇形速度滤波`);
+  };
+
+  fkVelocity.oninput = () => {
+    const val = Number(fkVelocity.value);
+    fkVelocityVal.textContent = val + ' m/s';
+    applyFkConfig({ velocity_threshold: val });
+  };
+
+  fkSmooth.oninput = () => {
+    const val = Number(fkSmooth.value);
+    fkSmoothVal.textContent = val.toFixed(2);
+    applyFkConfig({ fan_angle_smooth: val });
+  };
+
+  fkLowFloor.oninput = () => {
+    const val = Number(fkLowFloor.value);
+    fkLowFloorVal.textContent = val.toFixed(1) + ' Hz';
+    applyFkConfig({ low_floor_hz: val });
+  };
+
+  fkAdaptive.onchange = () => {
+    const enabled = fkAdaptive.checked;
+    applyFkConfig({ adaptive_threshold: enabled });
+    logEvent('ev-info', 'f-k滤波', `自适应阈值 ${enabled ? '开启' : '关闭'}`);
   };
 }
 

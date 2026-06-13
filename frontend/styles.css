@@ -475,6 +475,48 @@ html, body {
 .event-log .ev-liquid .tag { background: rgba(58, 139, 255, 0.2); color: var(--accent-blue); }
 .event-log .ev-info .tag { background: rgba(122, 159, 196, 0.2); color: var(--text-secondary); }
 
+.checkbox-label {
+  display: flex !important;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.checkbox-label input[type="checkbox"] {
+  width: auto;
+  cursor: pointer;
+  accent-color: var(--accent-cyan);
+}
+.checkbox-label span {
+  flex: 1;
+}
+
+.fk-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px;
+  background: rgba(0, 40, 80, 0.3);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+}
+.fk-stats > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.fk-stats span {
+  font-size: 10px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.fk-stats strong {
+  font-size: 14px;
+  color: var(--accent-cyan);
+  font-family: 'Consolas', monospace;
+}
+
 .bottom-bar {
   display: flex;
   justify-content: space-between;

@@ -23,6 +23,7 @@ from dask_resampler import (
 )
 from hdf5_reader import HDF5BatchReader, HDF5HandlePool, read_hdf5_slice_safe
 from simulator import DASSimulator
+from fk_filter import FKFanFilter, FKFilterConfig
 
 logging.basicConfig(
     level=logging.INFO,
@@ -130,6 +131,17 @@ class StreamController:
             hard_limit=48,
         )
 
+        self._fk_filter = FKFanFilter(FKFilterConfig(
+            enabled=True,
+            velocity_threshold=300.0,
+            fan_angle_smooth=0.12,
+            low_floor_hz=1.0,
+            adaptive_threshold=False,
+            window_taper=0.05,
+        ))
+        self._fk_diagnostics: dict = {"enabled": True}
+        self._fk_processing_time_ms: float = 0.0
+
     async def _process_and_push(self, phase: np.ndarray,
                                  fiber_idx: np.ndarray,
                                  time_idx: np.ndarray):
@@ -137,6 +149,17 @@ class StreamController:
         t0 = time.perf_counter()
 
         strain_rate = self.strain_calc.compute_continuous(phase)
+
+        # ---- f-k 扇形滤波：剔除海浪/船舶低速表面波 ----
+        t_fk0 = time.perf_counter()
+        filtered = self._fk_filter.filter_only(
+            strain_rate,
+            spatial_sampling_m=1.0,
+            temporal_sampling_hz=4000.0,
+        )
+        self._fk_processing_time_ms = (time.perf_counter() - t_fk0) * 1000.0
+        self._fk_diagnostics = self._fk_filter.get_diagnostics()
+        strain_rate = filtered
 
         self.rolling_window.append(strain_rate, fiber_idx, time_idx)
         window_data = self.rolling_window.get_rolling_window()
@@ -160,6 +183,10 @@ class StreamController:
             "pipeline_length_m": float(fiber_idx[-1]) if len(fiber_idx) > 0 else 0,
             "time_window_s": float(time_idx[-1] - time_idx[0]) if len(time_idx) > 1 else 0,
             "strain_abs_max": payload.get("abs_max", 0),
+            "fk_filter": {
+                **self._fk_diagnostics,
+                "processing_time_ms": round(self._fk_processing_time_ms, 2),
+            },
         })
 
         await self.manager.broadcast(payload)
@@ -569,4 +596,99 @@ async def leak_check():
         }
     except Exception as e:
         logger.error(f"Leak check failed: {e}", exc_info=True)
+        raise HTTPException(500, str(e))
+
+
+# ===================================================================
+#  f-k 扇形滤波 API
+# ===================================================================
+
+class FKFilterUpdateRequest(BaseModel):
+    """f-k 滤波配置更新请求体。"""
+    enabled: Optional[bool] = None
+    velocity_threshold: Optional[float] = None
+    fan_angle_smooth: Optional[float] = None
+    low_floor_hz: Optional[float] = None
+    high_cut_hz: Optional[float] = None
+    wavenumber_clip: Optional[float] = None
+    adaptive_threshold: Optional[bool] = None
+    adaptive_percentile: Optional[float] = None
+    window_taper: Optional[float] = None
+
+
+@app.get("/api/fk-filter/status")
+async def fk_filter_status():
+    """获取 f-k 滤波当前状态 & 最近一次诊断。"""
+    return {
+        "config": controller._fk_filter.config.__dict__,
+        "diagnostics": controller._fk_diagnostics,
+        "processing_time_ms": round(controller._fk_processing_time_ms, 2),
+    }
+
+
+@app.post("/api/fk-filter/update")
+async def fk_filter_update(req: FKFilterUpdateRequest):
+    """动态更新 f-k 滤波配置。
+
+    支持部分更新：只传需要改的字段即可。
+
+    示例:
+        POST /api/fk-filter/update
+        { "enabled": true, "velocity_threshold": 400.0 }
+    """
+    updates = req.model_dump(exclude_none=True)
+    if not updates:
+        return {"status": "unchanged", "config": controller._fk_filter.config.__dict__}
+
+    try:
+        controller._fk_filter.update_config(**updates)
+        return {
+            "status": "updated",
+            "applied": updates,
+            "current_config": controller._fk_filter.config.__dict__,
+        }
+    except Exception as e:
+        logger.error(f"FK filter update failed: {e}", exc_info=True)
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/fk-filter/spectrum")
+async def fk_filter_spectrum(decimate: int = 4):
+    """获取最近一次滤波的 f-k 谱（含掩码），用于前端频谱可视化。
+
+    返回数据会按 decimate 降采样以减少网络传输量。
+    """
+    result = controller._fk_filter.last_result
+    if result is None:
+        return {"available": False}
+
+    try:
+        d = max(1, int(decimate))
+        # 取能量谱的 dB 形式
+        energy = np.abs(result.fk_spectrum) ** 2
+        energy_db = 10 * np.log10(energy + 1e-20)
+        # 归一化到 0-1
+        e_max = float(np.max(energy_db))
+        e_min = float(np.min(energy_db))
+        if e_max - e_min > 1e-9:
+            energy_norm = (energy_db - e_min) / (e_max - e_min)
+        else:
+            energy_norm = np.zeros_like(energy_db)
+
+        # 降采样
+        energy_small = energy_norm[::d, ::d]
+        mask_small = result.mask[::d, ::d]
+
+        return {
+            "available": True,
+            "energy_spectrum": energy_small.tolist(),
+            "mask": mask_small.tolist(),
+            "freq_axis": result.freq_axis[::d].tolist(),
+            "wavenumber_axis": result.wavenumber_axis[::d].tolist(),
+            "noise_rejected_pct": round(result.noise_energy_ratio * 100, 3),
+            "velocity_used_m_s": round(result.velocity_used, 1),
+            "decimate_factor": d,
+        }
+    except Exception as e:
+        logger.error(f"FK spectrum fetch failed: {e}", exc_info=True)
         raise HTTPException(500, str(e))
